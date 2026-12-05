@@ -1,0 +1,17 @@
+# Virtual environment
+.venv/
+venv/
+
+# Python caches & test artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS / machine-specific shortcuts & temp files
+*.lnk
+*.tmp_save
+.DS_Store
+Thumbs.db
