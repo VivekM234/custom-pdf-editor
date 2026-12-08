@@ -86,3 +86,29 @@ def test_font_resolver_handles_subsetted_pdf_via_exact_system_match() -> None:
     assert "calibri" in resolved.display_family.lower()
     assert resolved.font_buffer is not None
     doc2.close()
+
+
+def test_cross_platform_font_dirs_and_nested_scan(monkeypatch, tmp_path) -> None:
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    mac_dirs = SystemFontIndex._default_font_dirs()
+    assert "/System/Library/Fonts" in mac_dirs
+    assert "/System/Library/Fonts/Supplemental" in mac_dirs
+    assert "/Library/Fonts" in mac_dirs
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    linux_dirs = SystemFontIndex._default_font_dirs()
+    assert "/usr/share/fonts" in linux_dirs
+
+    # Verify nested subdirectory font scanning (used on macOS Supplemental & Linux)
+    import shutil
+
+    nested = tmp_path / "Supplemental"
+    nested.mkdir()
+    shutil.copy(r"C:\Windows\Fonts\georgia.ttf", nested / "georgia.ttf")
+    idx = SystemFontIndex(font_dirs=[str(tmp_path)], use_cache=False)
+    idx.ensure_loaded()
+    match = idx.find_match("Georgia")
+    assert match is not None
+    assert "georgia" in match.family.lower()

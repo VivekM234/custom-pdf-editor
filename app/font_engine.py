@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -63,11 +64,11 @@ def _normalize_token(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", text.lower())
 
 
-def parse_font_style_from_name(name: str) -> tuple[str, bool, bool]:
+def parse_font_style_from_name(name: str, use_aliases: bool = True) -> tuple[str, bool, bool]:
     """Infer base family name, bold, and italic flags from a PDF font name."""
     clean = strip_subset_prefix(name)
     low = clean.lower().replace(" ", "")
-    if low in _PDF_FONT_ALIASES:
+    if use_aliases and low in _PDF_FONT_ALIASES:
         return _PDF_FONT_ALIASES[low]
 
     is_bold = any(
@@ -109,16 +110,11 @@ class SystemFontEntry:
 
 
 class SystemFontIndex:
-    """Indexes installed Windows/user TrueType and OpenType fonts for exact matching."""
+    """Indexes installed TrueType and OpenType fonts across Windows, macOS, and Linux."""
 
     def __init__(self, font_dirs: Optional[list[str]] = None, use_cache: bool = True) -> None:
         if font_dirs is None:
-            font_dirs = [r"C:\Windows\Fonts"]
-            local_fonts = os.path.join(
-                os.environ.get("LOCALAPPDATA", ""), "Microsoft", "Windows", "Fonts"
-            )
-            if local_fonts and os.path.isdir(local_fonts):
-                font_dirs.append(local_fonts)
+            font_dirs = self._default_font_dirs()
         self.font_dirs = [d for d in font_dirs if os.path.isdir(d)]
         self.use_cache = use_cache
         self.entries: list[SystemFontEntry] = []
@@ -127,6 +123,32 @@ class SystemFontIndex:
         self._by_family: dict[str, list[SystemFontEntry]] = {}
         self._face_bytes_cache: dict[tuple[str, int], bytes] = {}
         self._loaded = False
+
+    @staticmethod
+    def _default_font_dirs() -> list[str]:
+        home = Path.home()
+        if sys.platform == "win32":
+            dirs = [r"C:\Windows\Fonts"]
+            local_fonts = os.path.join(
+                os.environ.get("LOCALAPPDATA", ""), "Microsoft", "Windows", "Fonts"
+            )
+            if local_fonts:
+                dirs.append(local_fonts)
+            return dirs
+        if sys.platform == "darwin":
+            return [
+                "/System/Library/Fonts",
+                "/System/Library/Fonts/Supplemental",
+                "/Library/Fonts",
+                str(home / "Library" / "Fonts"),
+            ]
+        # Linux / BSD
+        return [
+            "/usr/share/fonts",
+            "/usr/local/share/fonts",
+            str(home / ".local" / "share" / "fonts"),
+            str(home / ".fonts"),
+        ]
 
     def ensure_loaded(self) -> None:
         """Load the font index from cache or scan font directories once."""
@@ -160,48 +182,61 @@ class SystemFontIndex:
                 pass
 
     def _get_cache_path(self) -> Path:
-        base = os.environ.get("LOCALAPPDATA") or str(Path.home())
-        return Path(base) / "CustomPdfEditor" / "font_index_v1.json"
+        if sys.platform == "win32":
+            base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
+        elif sys.platform == "darwin":
+            base = Path.home() / "Library" / "Caches"
+        else:
+            base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+        return base / "CustomPdfEditor" / "font_index_v2.json"
 
     def _compute_dir_signature(self) -> str:
         parts = []
         for d in sorted(self.font_dirs):
             try:
-                items = [
-                    f for f in os.listdir(d) if f.lower().endswith((".ttf", ".otf", ".ttc"))
-                ]
-                parts.append(f"{d}:{len(items)}:{os.path.getmtime(d):.0f}")
+                count = 0
+                latest_mtime = os.path.getmtime(d)
+                for root, _, files in os.walk(d):
+                    for f in files:
+                        if f.lower().endswith((".ttf", ".otf", ".ttc")):
+                            count += 1
+                    try:
+                        latest_mtime = max(latest_mtime, os.path.getmtime(root))
+                    except OSError:
+                        pass
+                parts.append(f"{d}:{count}:{latest_mtime:.0f}")
             except OSError:
                 parts.append(d)
         return "|".join(parts)
 
     def _scan_directories(self) -> None:
         self.entries.clear()
+        seen_paths: set[str] = set()
         for folder in self.font_dirs:
-            try:
-                filenames = sorted(os.listdir(folder))
-            except OSError:
-                continue
-            for fn in filenames:
-                ext = os.path.splitext(fn)[1].lower()
-                if ext not in (".ttf", ".otf", ".ttc"):
-                    continue
-                path = os.path.join(folder, fn)
-                try:
-                    if ext == ".ttc":
-                        col = TTCollection(path, lazy=True)
-                        for idx, tt in enumerate(col.fonts):
-                            entry = self._entry_from_ttfont(tt, path, idx)
+            for root, _, filenames in os.walk(folder):
+                for fn in sorted(filenames):
+                    ext = os.path.splitext(fn)[1].lower()
+                    if ext not in (".ttf", ".otf", ".ttc"):
+                        continue
+                    path = os.path.abspath(os.path.join(root, fn))
+                    if path in seen_paths:
+                        continue
+                    seen_paths.add(path)
+                    try:
+                        if ext == ".ttc":
+                            col = TTCollection(path, lazy=True)
+                            for idx, tt in enumerate(col.fonts):
+                                entry = self._entry_from_ttfont(tt, path, idx)
+                                if entry:
+                                    self.entries.append(entry)
+                        else:
+                            tt = TTFont(path, lazy=True)
+                            entry = self._entry_from_ttfont(tt, path, 0)
+                            tt.close()
                             if entry:
                                 self.entries.append(entry)
-                    else:
-                        tt = TTFont(path, lazy=True)
-                        entry = self._entry_from_ttfont(tt, path, 0)
-                        tt.close()
-                        if entry:
-                            self.entries.append(entry)
-                except Exception:
-                    continue
+                    except Exception:
+                        continue
 
     def _entry_from_ttfont(
         self, tt: TTFont, path: str, face_index: int
@@ -273,9 +308,10 @@ class SystemFontIndex:
         """Find the closest matching system font entry for a PDF or display font name."""
         self.ensure_loaded()
         clean = strip_subset_prefix(font_name)
-        alias_fam, alias_b, alias_i = parse_font_style_from_name(clean)
-        want_bold = alias_b if is_bold is None else is_bold
-        want_italic = alias_i if is_italic is None else is_italic
+        raw_fam, raw_b, raw_i = parse_font_style_from_name(clean, use_aliases=False)
+        alias_fam, alias_b, alias_i = parse_font_style_from_name(clean, use_aliases=True)
+        want_bold = (raw_b or alias_b) if is_bold is None else is_bold
+        want_italic = (raw_i or alias_i) if is_italic is None else is_italic
 
         # 1. Exact PostScript or Full Name match (only when style wasn't explicitly overridden)
         norm_clean = _normalize_token(clean)
@@ -285,8 +321,8 @@ class SystemFontIndex:
             if norm_clean in self._by_full:
                 return self._by_full[norm_clean]
 
-        # 2. Family + style match
-        for candidate_family in (alias_fam, clean):
+        # 2. Family + style match (prefer exact unaliased family like Helvetica on macOS before alias)
+        for candidate_family in (clean, raw_fam, alias_fam):
             fam_key = _normalize_token(candidate_family)
             if fam_key in self._by_family:
                 return self._pick_best_variant(self._by_family[fam_key], want_bold, want_italic)
@@ -639,10 +675,19 @@ class FontResolver:
                 )
 
         # 5. Style-matched system fallback (Serif / Mono / Sans + Bold / Italic)
-        fallback_fam = "Courier New" if is_mono else ("Times New Roman" if is_serif else "Arial")
-        entry = self.system_index.find_match(
-            fallback_fam, is_bold=want_bold, is_italic=want_italic
-        )
+        if is_mono:
+            fallback_candidates = ["Courier New", "Menlo", "Courier", "Liberation Mono", "DejaVu Sans Mono"]
+        elif is_serif:
+            fallback_candidates = ["Times New Roman", "Times", "Georgia", "Liberation Serif", "DejaVu Serif"]
+        else:
+            fallback_candidates = ["Arial", "Helvetica", "Helvetica Neue", "Liberation Sans", "DejaVu Sans"]
+
+        entry = None
+        for fb in fallback_candidates:
+            entry = self.system_index.find_match(fb, is_bold=want_bold, is_italic=want_italic)
+            if entry is not None:
+                break
+        fallback_fam = fallback_candidates[0]
         raw_fb = self.system_index.get_face_bytes(entry) if entry else None
         qt_fb = (
             self.qt_registry.register_bytes(raw_fb, entry.family)

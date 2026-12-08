@@ -241,6 +241,7 @@ class PdfCanvasView(QGraphicsView):
     deleteRequested = Signal(str)               # (edit_id)
     zoomChanged = Signal(float)                 # (new_zoom)
     selectionCleared = Signal()
+    pdfFileDropped = Signal(str)                # (local_path)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -257,6 +258,8 @@ class PdfCanvasView(QGraphicsView):
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
 
         self._mode = "edit"  # edit | add | pan
         self._preview_mode = False
@@ -669,3 +672,33 @@ class PdfCanvasView(QGraphicsView):
             event.accept()
             return
         super().keyReleaseEvent(event)
+
+    def dragEnterEvent(self, event) -> None:
+        if self._extract_dropped_pdf(event):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event) -> None:
+        if self._extract_dropped_pdf(event):
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event) -> None:
+        path = self._extract_dropped_pdf(event)
+        if path:
+            event.acceptProposedAction()
+            self.pdfFileDropped.emit(path)
+            return
+        super().dropEvent(event)
+
+    @staticmethod
+    def _extract_dropped_pdf(event) -> Optional[str]:
+        if not event.mimeData().hasUrls():
+            return None
+        for url in event.mimeData().urls():
+            path = url.toLocalFile()
+            if path and path.lower().endswith(".pdf"):
+                return path
+        return None

@@ -4,7 +4,7 @@ APP_STYLESHEET = """
 QMainWindow, QDialog {
     background-color: #181a1f;
     color: #e6e9ef;
-    font-family: "Segoe UI", Arial, sans-serif;
+    font-family: -apple-system, "SF Pro Text", "Helvetica Neue", "Segoe UI", Arial, sans-serif;
     font-size: 13px;
 }
 

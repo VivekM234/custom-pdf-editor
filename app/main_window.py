@@ -9,12 +9,13 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QStandardPaths, Qt, QTimer
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
     QCloseEvent,
     QDragEnterEvent,
+    QDragMoveEvent,
     QDropEvent,
     QIcon,
     QKeySequence,
@@ -25,7 +26,9 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
+    QInputDialog,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -37,7 +40,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.models import ResolvedFont, TextEdit, TextRun
-from app.pdf_engine import DetectedPdfStyle, PdfDocumentEngine
+from app.pdf_engine import DetectedPdfStyle, PdfDocumentEngine, PdfPasswordRequiredError
 from app.widgets.canvas_view import PdfCanvasView
 from app.widgets.find_bar import FindReplaceBar
 from app.widgets.inspector_panel import InspectorPanel
@@ -124,6 +127,10 @@ class MainWindow(QMainWindow):
         self.engine = PdfDocumentEngine()
         self._edits: dict[str, TextEdit] = {}
         self._primary_style: Optional[DetectedPdfStyle] = None
+        self._last_dir = (
+            QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+            or str(Path.home())
+        )
         self._current_page = 0
         self._selected_edit_id: Optional[str] = None
         self._active_editing_id: Optional[str] = None
@@ -250,6 +257,7 @@ class MainWindow(QMainWindow):
         self.canvas.deleteRequested.connect(self._on_delete_requested)
         self.canvas.zoomChanged.connect(self._on_zoom_changed)
         self.canvas.selectionCleared.connect(self._on_selection_cleared)
+        self.canvas.pdfFileDropped.connect(self._handle_dropped_pdf)
         splitter.addWidget(self.canvas)
 
         self.inspector = InspectorPanel()
@@ -474,9 +482,13 @@ class MainWindow(QMainWindow):
         if not self._confirm_discard_if_dirty():
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, "Open PDF File", "", "PDF Files (*.pdf);;All Files (*.*)"
+            self,
+            "Open PDF File",
+            self._last_dir,
+            "PDF Files (*.pdf *.PDF);;All Files (*)",
         )
         if path:
+            self._last_dir = os.path.dirname(path)
             self.open_pdf(path)
 
     def _action_new_blank(self) -> None:
@@ -486,11 +498,34 @@ class MainWindow(QMainWindow):
         self._reset_document_state()
 
     def open_pdf(self, path: str) -> None:
-        try:
-            self.engine.open_file(path)
-        except Exception as exc:
-            QMessageBox.critical(self, "Failed to Open PDF", f"Could not open PDF:\n{exc}")
+        if not path or not os.path.isfile(path):
+            QMessageBox.warning(
+                self, "File Not Found", f"Could not find PDF file:\n{path}"
+            )
             return
+
+        password: Optional[str] = None
+        while True:
+            try:
+                self.engine.open_file(path, password=password)
+                break
+            except PdfPasswordRequiredError:
+                pwd, ok = QInputDialog.getText(
+                    self,
+                    "Password Required",
+                    f"Enter password to open {os.path.basename(path)}:",
+                    QLineEdit.EchoMode.Password,
+                )
+                if not ok:
+                    return
+                password = pwd
+            except Exception as exc:
+                QMessageBox.critical(
+                    self, "Failed to Open PDF", f"Could not open PDF:\n{exc}"
+                )
+                return
+
+        self._last_dir = os.path.dirname(os.path.abspath(path))
         self._reset_document_state()
 
     def _refresh_detected_font_banner(self) -> None:
@@ -498,7 +533,8 @@ class MainWindow(QMainWindow):
         if self._primary_style is None:
             self._detected_pill.setVisible(False)
             self.inspector.set_detected_font_summary(
-                "No text detected yet — defaults to Arial 12 pt"
+                "No selectable text layer detected (scanned or blank PDF). "
+                "Use Type Anywhere or double-click to write."
             )
             return
         st = self._primary_style
@@ -542,9 +578,9 @@ class MainWindow(QMainWindow):
     def _action_save_as(self) -> bool:
         if not self.engine.is_open:
             return False
-        default_dir = self.engine.file_path or "edited.pdf"
+        default_dir = self.engine.file_path or os.path.join(self._last_dir, "edited.pdf")
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save PDF As", default_dir, "PDF Files (*.pdf)"
+            self, "Save PDF As", default_dir, "PDF Files (*.pdf *.PDF);;All Files (*)"
         )
         if not path:
             return False
@@ -1279,20 +1315,33 @@ class MainWindow(QMainWindow):
 
     # --- Drag & Drop / Window Close ---
 
-    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        if event.mimeData().hasUrls():
-            for url in event.mimeData().urls():
-                if url.toLocalFile().lower().endswith(".pdf"):
-                    event.acceptProposedAction()
-                    return
-
-    def dropEvent(self, event: QDropEvent) -> None:
+    @staticmethod
+    def _extract_dropped_pdf(event) -> Optional[str]:
+        if not event.mimeData().hasUrls():
+            return None
         for url in event.mimeData().urls():
             path = url.toLocalFile()
-            if path.lower().endswith(".pdf"):
-                if self._confirm_discard_if_dirty():
-                    self.open_pdf(path)
-                break
+            if path and path.lower().endswith(".pdf") and os.path.isfile(path):
+                return path
+        return None
+
+    def _handle_dropped_pdf(self, path: str) -> None:
+        if self._confirm_discard_if_dirty():
+            self.open_pdf(path)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if self._extract_dropped_pdf(event):
+            event.acceptProposedAction()
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
+        if self._extract_dropped_pdf(event):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        path = self._extract_dropped_pdf(event)
+        if path:
+            event.acceptProposedAction()
+            self._handle_dropped_pdf(path)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._confirm_discard_if_dirty():

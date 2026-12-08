@@ -14,6 +14,10 @@ from app.font_engine import FontResolver, SystemFontIndex, strip_subset_prefix
 from app.models import DocumentFontInfo, ResolvedFont, TextEdit, TextRun
 
 
+class PdfPasswordRequiredError(Exception):
+    """Raised when opening an encrypted PDF that requires a password."""
+
+
 @dataclass
 class DetectedPdfStyle:
     """Auto-detected dominant or nearest typography style in an uploaded PDF."""
@@ -117,12 +121,20 @@ class PdfDocumentEngine:
     def page_count(self) -> int:
         return len(self.doc) if self.doc is not None else 0
 
-    def open_file(self, path: str) -> None:
-        """Open a PDF from disk and index its embedded fonts."""
+    def open_file(self, path: str, password: Optional[str] = None) -> None:
+        """Open a PDF from disk, authenticate if encrypted, and index its embedded fonts."""
         with open(path, "rb") as fh:
             data = fh.read()
+        doc = pymupdf.open(stream=data, filetype="pdf")
+        if doc.needs_pass:
+            if not password or not doc.authenticate(password):
+                doc.close()
+                raise PdfPasswordRequiredError("This PDF is password-protected.")
+        elif doc.is_encrypted:
+            doc.authenticate("")
+
         self.close()
-        self.doc = pymupdf.open(stream=data, filetype="pdf")
+        self.doc = doc
         self._base_pdf_bytes = data
         self.file_path = os.path.abspath(path)
         self.doc_fonts = self.font_resolver.index_document(self.doc)

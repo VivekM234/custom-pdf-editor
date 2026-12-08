@@ -346,11 +346,22 @@ class InspectorPanel(QWidget):
             self.colorChanged.emit(rgb)
 
     def _browse_custom_font(self) -> None:
+        import os
+        import sys
+        from pathlib import Path
+
+        if sys.platform == "darwin":
+            start_dir = "/Library/Fonts" if os.path.isdir("/Library/Fonts") else str(Path.home())
+        elif sys.platform == "win32":
+            start_dir = r"C:\Windows\Fonts"
+        else:
+            start_dir = "/usr/share/fonts" if os.path.isdir("/usr/share/fonts") else str(Path.home())
+
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Select Font File",
-            r"C:\Windows\Fonts",
-            "Font Files (*.ttf *.otf);;All Files (*.*)",
+            start_dir,
+            "Font Files (*.ttf *.otf *.ttc);;All Files (*)",
         )
         if path:
             self.customFontChosen.emit(path)

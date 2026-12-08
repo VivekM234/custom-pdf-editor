@@ -8,7 +8,7 @@ from pathlib import Path
 import pymupdf
 
 from app.models import TextEdit
-from app.pdf_engine import PdfDocumentEngine
+from app.pdf_engine import PdfDocumentEngine, PdfPasswordRequiredError
 
 
 def test_edit_existing_text_preserves_font_background_and_adjacent_lines(tmp_path: Path) -> None:
@@ -215,5 +215,58 @@ def test_mainwindow_headless_smoke(tmp_path: Path) -> None:
     assert "Added Note" in saved_txt
     reopened.close()
 
+    win.close()
+    app.processEvents()
+
+
+def test_encrypted_pdf_and_canvas_drop(tmp_path: Path) -> None:
+    import pytest
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
+    from PySide6.QtGui import QDropEvent
+    from PySide6.QtWidgets import QApplication
+    from app.main_window import MainWindow
+
+    sec_pdf = tmp_path / "locked.pdf"
+    doc = pymupdf.open()
+    p = doc.new_page()
+    p.insert_text((50, 50), "Secret Content", fontsize=12)
+    doc.save(
+        str(sec_pdf),
+        encryption=pymupdf.PDF_ENCRYPT_AES_256,
+        user_pw="open123",
+        owner_pw="owner123",
+    )
+    doc.close()
+
+    engine = PdfDocumentEngine()
+    with pytest.raises(PdfPasswordRequiredError):
+        engine.open_file(str(sec_pdf))
+    engine.open_file(str(sec_pdf), password="open123")
+    assert "Secret Content" in engine.get_page_runs(0)[0].original_text
+    engine.close()
+
+    # Verify dropping a PDF onto PdfCanvasView opens it in MainWindow
+    open_pdf = tmp_path / "dropped.pdf"
+    d2 = pymupdf.open()
+    d2.new_page().insert_text((50, 50), "Dropped OK", fontsize=12)
+    d2.save(str(open_pdf))
+    d2.close()
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(open_pdf))])
+    ev = QDropEvent(
+        QPointF(20, 20),
+        Qt.DropAction.CopyAction,
+        mime,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    win.canvas.dropEvent(ev)
+    app.processEvents()
+    assert win.engine.is_open
+    assert "Dropped OK" in win.engine.get_page_runs(0)[0].original_text
     win.close()
     app.processEvents()
