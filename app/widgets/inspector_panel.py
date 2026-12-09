@@ -46,6 +46,7 @@ class InspectorPanel(QWidget):
     deleteRequested = Signal(str)         # edit_id
     pendingEditClicked = Signal(int, str) # (page_index, edit_id)
     startWritingModeRequested = Signal()
+    moveBlockModeRequested = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -184,6 +185,14 @@ class InspectorPanel(QWidget):
         self._custom_font_btn = QPushButton("Load Custom .ttf / .otf Font...")
         self._custom_font_btn.clicked.connect(self._browse_custom_font)
         card_lay.addWidget(self._custom_font_btn)
+
+        # Move Paragraph Block shortcut
+        self._move_block_btn = QPushButton("✥ Move Paragraph Block")
+        self._move_block_btn.setToolTip(
+            "Switch to Move Blocks mode to drag this entire paragraph together with snapping guidelines"
+        )
+        self._move_block_btn.clicked.connect(self.moveBlockModeRequested)
+        card_lay.addWidget(self._move_block_btn)
 
         # Revert & Delete row
         row_act = QHBoxLayout()

@@ -70,6 +70,7 @@ class TextRun:
     ascender: float = 0.8
     descender: float = -0.2
     line_height: float = 0.0
+    block_id: str = ""
     char_bboxes: list[tuple[float, float, float, float]] = field(default_factory=list)
 
     @property
@@ -113,6 +114,7 @@ class TextEdit:
     custom_font_path: Optional[str] = None
     line_height: float = 0.0
     direction: tuple[float, float] = (1.0, 0.0)
+    block_id: str = ""
     style_modified: bool = False
     resolved_font: Optional[ResolvedFont] = None
 

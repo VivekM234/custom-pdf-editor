@@ -187,27 +187,42 @@ class PdfDocumentEngine:
 
         runs: list[TextRun] = []
         run_counter = 0
+        block_counter = 0
 
-        # Collect line y-origins to estimate natural line spacing
-        line_entries: list[tuple[float, dict]] = []
+        # Collect line y-origins along with paragraph block IDs (splitting on large gaps/columns)
+        line_entries: list[tuple[float, dict, str]] = []
         for block in raw.get("blocks", []):
             if block.get("type", 0) != 0:
                 continue
+            cur_block_id = f"p{page_index}_b{block_counter}"
+            block_counter += 1
+            prev_y: Optional[float] = None
+            prev_sz = 12.0
             for line in block.get("lines", []):
                 spans = line.get("spans", [])
                 if not spans:
                     continue
-                line_entries.append((float(spans[0]["origin"][1]), line))
+                cur_y = float(spans[0]["origin"][1])
+                cur_sz = float(spans[0].get("size", 12.0))
+                if prev_y is not None:
+                    dy = cur_y - prev_y
+                    gap_limit = max(prev_sz, cur_sz) * 1.95
+                    if dy > gap_limit or dy < -max(prev_sz, cur_sz) * 0.5:
+                        cur_block_id = f"p{page_index}_b{block_counter}"
+                        block_counter += 1
+                line_entries.append((cur_y, line, cur_block_id))
+                prev_y = cur_y
+                prev_sz = cur_sz
 
-        for line_idx, (_, line) in enumerate(line_entries):
+        for line_idx, (_, line, line_block_id) in enumerate(line_entries):
             direction = tuple(float(v) for v in line.get("dir", (1.0, 0.0)))
             spans = line.get("spans", [])
             if not spans:
                 continue
 
-            # Estimate line height from next line in the same column if close
+            # Estimate line height from next line in the same paragraph if close
             est_line_height = 0.0
-            if line_idx + 1 < len(line_entries):
+            if line_idx + 1 < len(line_entries) and line_entries[line_idx + 1][2] == line_block_id:
                 dy = line_entries[line_idx + 1][0] - line_entries[line_idx][0]
                 first_sz = float(spans[0].get("size", 12.0))
                 if first_sz * 0.8 <= dy <= first_sz * 2.2:
@@ -297,6 +312,7 @@ class PdfDocumentEngine:
                         ascender=float(first.get("ascender", 0.8)),
                         descender=float(first.get("descender", -0.2)),
                         line_height=est_line_height if est_line_height > 0 else sz * 1.22,
+                        block_id=line_block_id,
                         char_bboxes=char_bboxes,
                     )
                 )

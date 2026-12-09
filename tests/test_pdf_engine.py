@@ -270,3 +270,89 @@ def test_encrypted_pdf_and_canvas_drop(tmp_path: Path) -> None:
     assert "Dropped OK" in win.engine.get_page_runs(0)[0].original_text
     win.close()
     app.processEvents()
+
+
+def test_snap_guidelines_and_paragraph_block_move(tmp_path: Path) -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QPointF, QRectF
+    from PySide6.QtWidgets import QApplication
+    from app.main_window import MainWindow
+    from app.widgets.canvas_view import compute_snap_adjustment
+
+    # 1. Test magnetic snap math (left-edge alignment + page center)
+    moving = QRectF(73.0, 202.0, 120.0, 40.0)
+    targets = [(QRectF(70.0, 60.0, 150.0, 30.0), 80.0)]
+    dx, dy, guides = compute_snap_adjustment(
+        moving, targets, page_size=(600.0, 800.0), tolerance=5.0, moving_baseline_y=215.0
+    )
+    assert abs(dx - (-3.0)) < 1e-6
+    assert any(g.color == "#06b6d4" and abs(g.x1 - 70.0) < 1e-6 for g in guides)
+
+    # Page center snap (page_cx = 300.0 -> moving center = 298.0 => dx = +2.0)
+    moving_center = QRectF(238.0, 380.0, 120.0, 40.0)
+    dx_c, dy_c, guides_c = compute_snap_adjustment(
+        moving_center, [], page_size=(600.0, 800.0), tolerance=5.0
+    )
+    assert abs(dx_c - 2.0) < 1e-6
+    assert abs(dy_c - 0.0) < 1e-6
+    assert len(guides_c) == 2
+    assert all(g.color == "#ec4899" for g in guides_c)
+
+    # 2. End-to-end paragraph edit + block move + undo/redo + save
+    src_pdf = tmp_path / "para.pdf"
+    out_pdf = tmp_path / "para_moved.pdf"
+    doc = pymupdf.open()
+    p = doc.new_page(width=600, height=800)
+    p.insert_font(fontname="FGeo", fontfile=r"C:\Windows\Fonts\georgia.ttf")
+    p.insert_text((60, 80), "Line One", fontname="FGeo", fontsize=12)
+    p.insert_text((60, 95), "Line Two", fontname="FGeo", fontsize=12)
+    p.insert_text((60, 110), "Line Three", fontname="FGeo", fontsize=12)
+    p.insert_text((60, 300), "Footer Block", fontname="FGeo", fontsize=12)
+    doc.save(str(src_pdf))
+    doc.close()
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    win.open_pdf(str(src_pdf))
+    runs = win.engine.get_page_runs(0)
+    assert len(runs) == 4
+    para_bid = runs[0].block_id
+    assert para_bid == runs[1].block_id == runs[2].block_id
+    assert runs[3].block_id != para_bid
+
+    # Edit line 2 first
+    win._on_run_clicked(runs[1].run_id, QPointF(70.0, 92.0))
+    win._on_edit_text_changed(runs[1].run_id, "Line Two Edited")
+    win._on_edit_text_committed(runs[1].run_id, "Line Two Edited")
+
+    # Move entire paragraph block by (+50, +90)
+    win._on_block_drag_prepare(para_bid)
+    win._on_block_moved(para_bid, 50.0, 90.0)
+
+    # All 3 paragraph lines must have shifted consistently
+    assert abs(win._edits[runs[0].run_id].origin[0] - 110.0) < 0.1
+    assert abs(win._edits[runs[0].run_id].origin[1] - 170.0) < 0.1
+    assert abs(win._edits[runs[1].run_id].origin[1] - 185.0) < 0.1
+    assert abs(win._edits[runs[2].run_id].origin[1] - 200.0) < 0.1
+    assert win._edits[runs[1].run_id].new_text == "Line Two Edited"
+
+    # Undo should revert the whole block move cleanly while preserving the text edit
+    win._undo_stack.undo()
+    assert abs(win._edits[runs[1].run_id].origin[1] - 95.0) < 0.1
+    assert runs[0].run_id not in win._edits
+
+    # Redo and save
+    win._undo_stack.redo()
+    assert win._perform_save(str(out_pdf)) is True
+
+    reopened = pymupdf.open(str(out_pdf))
+    new_runs = win.engine.get_page_runs(0)
+    by_txt = {r.original_text: r for r in new_runs}
+    assert abs(by_txt["Line One"].origin[0] - 110.0) < 0.2
+    assert abs(by_txt["Line One"].origin[1] - 170.0) < 0.2
+    assert abs(by_txt["Line Two Edited"].origin[1] - 185.0) < 0.2
+    assert abs(by_txt["Line Three"].origin[1] - 200.0) < 0.2
+    assert abs(by_txt["Footer Block"].origin[1] - 300.0) < 0.2
+    reopened.close()
+    win.close()
+    app.processEvents()

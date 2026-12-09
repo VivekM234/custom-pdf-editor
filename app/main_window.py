@@ -134,6 +134,8 @@ class MainWindow(QMainWindow):
         self._current_page = 0
         self._selected_edit_id: Optional[str] = None
         self._active_editing_id: Optional[str] = None
+        self._active_drag_block_id: Optional[str] = None
+        self._pre_drag_snapshots: dict[str, Optional[TextEdit]] = {}
         self._snapshot_before_typing: Optional[TextEdit] = None
         self._page_structure_dirty = False
         self._undo_stack = QUndoStack(self)
@@ -254,6 +256,8 @@ class MainWindow(QMainWindow):
         self.canvas.editTextChanged.connect(self._on_edit_text_changed)
         self.canvas.editTextCommitted.connect(self._on_edit_text_committed)
         self.canvas.editMoved.connect(self._on_edit_moved)
+        self.canvas.blockDragPrepare.connect(self._on_block_drag_prepare)
+        self.canvas.blockMoved.connect(self._on_block_moved)
         self.canvas.deleteRequested.connect(self._on_delete_requested)
         self.canvas.zoomChanged.connect(self._on_zoom_changed)
         self.canvas.selectionCleared.connect(self._on_selection_cleared)
@@ -271,6 +275,7 @@ class MainWindow(QMainWindow):
         self.inspector.deleteRequested.connect(self._on_delete_requested)
         self.inspector.pendingEditClicked.connect(self._jump_to_edit)
         self.inspector.startWritingModeRequested.connect(self._activate_write_mode)
+        self.inspector.moveBlockModeRequested.connect(self._activate_move_block_mode)
         splitter.addWidget(self.inspector)
 
         splitter.setStretchFactor(0, 0)
@@ -382,6 +387,15 @@ class MainWindow(QMainWindow):
         mode_grp.addAction(self._act_mode_add)
         tb.addAction(self._act_mode_add)
 
+        self._act_mode_move = QAction("Move Blocks", self)
+        self._act_mode_move.setCheckable(True)
+        self._act_mode_move.setToolTip(
+            "Drag entire paragraphs/blocks together with snapping guidelines (hold Ctrl for freehand)"
+        )
+        self._act_mode_move.triggered.connect(lambda: self._switch_tool_mode("move_block"))
+        mode_grp.addAction(self._act_mode_move)
+        tb.addAction(self._act_mode_move)
+
         self._act_mode_pan = QAction("Pan", self)
         self._act_mode_pan.setCheckable(True)
         self._act_mode_pan.setToolTip("Drag to pan around the page (or hold Space)")
@@ -438,6 +452,15 @@ class MainWindow(QMainWindow):
         self._switch_tool_mode("add")
         self.statusBar().showMessage(
             "Click anywhere on the page to start typing in the detected PDF font", 4000
+        )
+
+    def _activate_move_block_mode(self) -> None:
+        self._commit_current_focus()
+        self._act_mode_move.setChecked(True)
+        self._switch_tool_mode("move_block")
+        self.statusBar().showMessage(
+            "Drag any paragraph block to reposition it neatly with snapping guidelines (hold Ctrl to bypass snap)",
+            5000,
         )
 
     def _on_preview_toggled(self, enabled: bool) -> None:
@@ -630,12 +653,19 @@ class MainWindow(QMainWindow):
         self.sidebar.set_thumbnails(thumbs, self._current_page)
         self.sidebar.set_document_fonts(self.engine.doc_fonts)
 
+    def _is_active_or_dragged_edit(self, ed: TextEdit) -> bool:
+        if ed.is_modified or ed.edit_id == self._active_editing_id:
+            return True
+        if self._active_drag_block_id and (ed.block_id or ed.edit_id) == self._active_drag_block_id:
+            return True
+        return False
+
     def _current_page_redact_bboxes(self) -> list[tuple[float, float, float, float]]:
         bboxes: list[tuple[float, float, float, float]] = []
         for ed in self._edits.values():
             if ed.page_index != self._current_page or ed.is_new or ed.redact_bbox is None:
                 continue
-            if ed.is_modified or ed.edit_id == self._active_editing_id:
+            if self._is_active_or_dragged_edit(ed):
                 bboxes.append(ed.redact_bbox)
         return bboxes
 
@@ -661,7 +691,7 @@ class MainWindow(QMainWindow):
             for ed in self._edits.values():
                 if ed.page_index != pidx:
                     continue
-                if ed.is_modified or ed.edit_id == self._active_editing_id:
+                if self._is_active_or_dragged_edit(ed):
                     resolved = self._resolve_for_edit(ed)
                     ed.resolved_font = resolved
                     page_edits_with_fonts.append((ed, resolved))
@@ -703,7 +733,7 @@ class MainWindow(QMainWindow):
             for ed in self._edits.values()
             if ed.page_index == pidx
             and ed.run_id
-            and (ed.is_modified or ed.edit_id == self._active_editing_id)
+            and self._is_active_or_dragged_edit(ed)
         }
         self.canvas.set_hidden_run_ids(hidden)
 
@@ -837,6 +867,7 @@ class MainWindow(QMainWindow):
             is_serif=is_serif,
             is_mono=is_mono,
             line_height=line_height,
+            block_id=edit_id,
         )
         resolved = self._resolve_for_edit(edit)
         edit.resolved_font = resolved
@@ -932,6 +963,79 @@ class MainWindow(QMainWindow):
         self._undo_stack.push(
             TextEditSnapshotCommand(self, edit_id, before, edit, "Move Text")
         )
+        self.inspector.refresh_pending_edits(list(self._edits.values()))
+        self._update_window_title()
+        self._schedule_live_preview()
+
+    def _on_block_drag_prepare(self, block_id: str) -> None:
+        """Promote all runs in a paragraph block to movable items before dragging."""
+        self._commit_current_focus()
+        self._prune_unmodified_active()
+        self._active_drag_block_id = block_id
+        self._pre_drag_snapshots.clear()
+
+        pidx = self._current_page
+        for run in self.engine.get_page_runs(pidx):
+            if (run.block_id or run.run_id) != block_id:
+                continue
+            existing = self._edits.get(run.run_id)
+            if existing is not None:
+                if existing.deleted:
+                    continue
+                self._pre_drag_snapshots[existing.edit_id] = (
+                    copy.deepcopy(existing) if existing.is_modified else None
+                )
+            else:
+                ed = self._make_edit_from_run(run)
+                self._edits[ed.edit_id] = ed
+                self._pre_drag_snapshots[ed.edit_id] = None
+                resolved = self._resolve_for_edit(ed)
+                ed.resolved_font = resolved
+                self.canvas.add_or_update_edit_item(ed, resolved, preserve_cursor=False)
+
+        for ed in self._edits.values():
+            if ed.page_index == pidx and not ed.deleted and (ed.block_id or ed.edit_id) == block_id:
+                self._pre_drag_snapshots.setdefault(
+                    ed.edit_id, copy.deepcopy(ed) if ed.is_modified else None
+                )
+
+        self._refresh_page_background()
+
+    def _on_block_moved(self, block_id: str, dx: float, dy: float) -> None:
+        """Commit synchronized paragraph block move with a single undoable command."""
+        self._active_drag_block_id = None
+        pidx = self._current_page
+        moved_any = abs(dx) > 0.05 or abs(dy) > 0.05
+
+        if not moved_any:
+            for eid, before in list(self._pre_drag_snapshots.items()):
+                ed = self._edits.get(eid)
+                if ed is not None and before is None and not ed.is_modified:
+                    self._edits.pop(eid, None)
+                    self.canvas.remove_edit_item(eid)
+            self._pre_drag_snapshots.clear()
+            self._refresh_page_background()
+            return
+
+        changes: list[tuple[str, Optional[TextEdit], Optional[TextEdit]]] = []
+        for ed in list(self._edits.values()):
+            if ed.page_index != pidx or ed.deleted:
+                continue
+            if (ed.block_id or ed.edit_id) != block_id:
+                continue
+            before = self._pre_drag_snapshots.get(
+                ed.edit_id, copy.deepcopy(ed) if ed.is_modified else None
+            )
+            ed.origin = (ed.origin[0] + dx, ed.origin[1] + dy)
+            ed.style_modified = True
+            changes.append((ed.edit_id, before, ed))
+
+        self._pre_drag_snapshots.clear()
+        if changes:
+            self._undo_stack.push(
+                BatchReplaceCommand(self, changes, description="Move Paragraph Block")
+            )
+        self._refresh_page_background()
         self.inspector.refresh_pending_edits(list(self._edits.values()))
         self._update_window_title()
         self._schedule_live_preview()
@@ -1236,6 +1340,7 @@ class MainWindow(QMainWindow):
             run_id=run.run_id,
             line_height=run.line_height,
             direction=run.direction,
+            block_id=run.block_id or run.run_id,
         )
 
     def _replace_text_preserving_case(

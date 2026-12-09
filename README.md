@@ -13,6 +13,7 @@ A cross-platform desktop PDF editor for **Windows**, **macOS**, and **Linux** bu
   1. **Embedded PDF Font (Exact)** when the PDF embeds a full font covering all typed glyphs.
   2. **Exact System Font Match** across `C:\Windows\Fonts`, macOS `/System/Library/Fonts` & `~/Library/Fonts`, and Linux `/usr/share/fonts`.
   3. **Custom Font File / Style Fallback** via `.ttf`/`.otf`/`.ttc` loading or Serif/Sans/Mono + Bold/Italic matching.
+- **Move Paragraph Blocks & Snapping Guidelines**: Switch to **Move Blocks** (or click **Move Paragraph Block** in the Inspector) to drag entire multi-line paragraphs together while keeping line spacing consistent, with magnetic alignment guides for edges, centers, baselines, and page centerlines (hold `Ctrl` to bypass snapping).
 - **Encrypted PDF Support, Drag & Drop, Find & Replace (`Ctrl+F` / `Cmd+F`), Page Management, and Undo / Redo**.
 
 ## Running on Windows
